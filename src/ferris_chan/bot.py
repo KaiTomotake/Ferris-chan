@@ -290,7 +290,7 @@ class Client(discord.Client):
         await self.tree.sync()
         self.daily_question.start()
 
-    @discord.ext.tasks.loop(time=datetime.time(hour=21, minute=20, tzinfo=JST))
+    @discord.ext.tasks.loop(time=datetime.time(hour=5, minute=0, tzinfo=JST))
     async def daily_question(self) -> None:
         channel = self.get_channel(1533504892503855166)
         await channel.send("start daily_question...")
