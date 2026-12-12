@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools >= 77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ferris_chan"
+description = "Rust Developers JP Discord BOT"
+version = "0.1.0"
+dependencies = ["discord.py==2.7.1", "python-dotenv==1.2.4"]
+requires-python = ">=3.14"
+readme = "README.md"
+
+[[project.authors]]
+name = "Kai Tomotake"
+email = "kaitomotake@mail.rust-lang.jp"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ferris_chan"]
