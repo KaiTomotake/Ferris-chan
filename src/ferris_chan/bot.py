@@ -2,16 +2,19 @@ import asyncio
 import collections
 import contextlib
 import datetime
+import io
 import json
 import logging
 import pathlib
 import random
+import secrets
 import sqlite3
 import typing
 import unicodedata
 
 import discord
 import discord.ext.tasks
+from PIL import Image, ImageDraw, ImageFont
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 DB_PATH = pathlib.Path(__file__).parents[2].joinpath("bot.db")
@@ -20,6 +23,7 @@ JSON_PATH = pathlib.Path(__file__).parents[2].joinpath("questions.json")
 log = logging.getLogger(__name__)
 
 RANK_EMOJIS = {1: "🥇", 2: "🥈", 3: "🥉"}
+CAPTCHA_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 ranking_locks: collections.defaultdict[int, asyncio.Lock] = collections.defaultdict(asyncio.Lock)
 
@@ -180,6 +184,205 @@ def build_view(post_id: int) -> discord.ui.View:
     view.add_item(AnswerButton(post_id))
     return view
 
+def can_assign_role(guild: discord.Guild, role: discord.Role) -> bool:
+    bot_member = guild.me
+    return (
+        role.guild.id == guild.id
+        and not role.is_default()
+        and not role.managed
+        and bot_member is not None
+        and bot_member.guild_permissions.manage_roles
+        and role < bot_member.top_role
+    )
+
+def generate_captcha_text(length: int = 5) -> str:
+    return "".join(secrets.choice(CAPTCHA_ALPHABET) for _ in range(length))
+
+def generate_captcha_image(text: str) -> discord.File:
+    width, height = 220, 80
+    image = Image.new("RGB", (width, height), color=(245, 245, 245))
+    draw = ImageDraw.Draw(image)
+    for _ in range(400):
+        x, y = secrets.randbelow(width), secrets.randbelow(height)
+        shade = secrets.randbelow(121) + 100
+        draw.point((x, y), fill=(shade, shade, shade))
+    for _ in range(6):
+        points = [
+            (secrets.randbelow(width), secrets.randbelow(height))
+            for _ in range(2)
+        ]
+        shade = secrets.randbelow(51) + 150
+        draw.line(points, fill=(shade, shade, shade), width=1)
+
+    try:
+        font = ImageFont.load_default(size=36)
+    except TypeError:
+        font = ImageFont.load_default()
+    bounds = draw.textbbox((0, 0), text, font=font)
+    x = (width - (bounds[2] - bounds[0])) // 2
+    y = (height - (bounds[3] - bounds[1])) // 2
+    draw.text((x, y), text, fill=(20, 20, 20), font=font)
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    buffer.seek(0)
+    return discord.File(buffer, filename="captcha.png")
+
+async def grant_verification_role(
+    interaction: discord.Interaction, role_id: int, reason: str
+) -> None:
+    guild = interaction.guild
+    if guild is None or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "サーバー内でのみ認証できます。", ephemeral=True
+        )
+        return
+
+    role = guild.get_role(role_id)
+    if role is None or not can_assign_role(guild, role):
+        await interaction.response.send_message(
+            "ロールが見つからないか、BOTが付与できません。", ephemeral=True
+        )
+        return
+    if role in interaction.user.roles:
+        await interaction.response.send_message("既に認証済みです。", ephemeral=True)
+        return
+
+    try:
+        await interaction.user.add_roles(role, reason=reason)
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "権限不足でロールを付与できません。", ephemeral=True
+        )
+        return
+    await interaction.response.send_message("認証に成功しました。", ephemeral=True)
+
+class VerificationCaptchaModal(discord.ui.Modal):
+    def __init__(
+        self,
+        role_id: int,
+        user_id: int,
+        answer: str,
+        title: str,
+        label: str,
+        reason: str,
+        max_length: int,
+    ) -> None:
+        super().__init__(title=title)
+        self.role_id = role_id
+        self.user_id = user_id
+        self.answer = answer
+        self.reason = reason
+        self.answer_input = discord.ui.TextInput(
+            label=label, min_length=1, max_length=max_length
+        )
+        self.add_item(self.answer_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "この認証は開始したユーザーのみ回答できます。", ephemeral=True
+            )
+            return
+        if self.answer_input.value.strip().upper() != self.answer.upper():
+            await interaction.response.send_message(
+                "不正解です。もう一度お試しください。", ephemeral=True
+            )
+            return
+        await grant_verification_role(interaction, self.role_id, self.reason)
+
+class ImageCaptchaView(discord.ui.View):
+    def __init__(self, role_id: int, user_id: int, answer: str) -> None:
+        super().__init__(timeout=120)
+        self.role_id = role_id
+        self.user_id = user_id
+        self.answer = answer
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.user_id:
+            return True
+        await interaction.response.send_message(
+            "この認証は開始したユーザーのみ回答できます。", ephemeral=True
+        )
+        return False
+
+    @discord.ui.button(label="回答を入力", style=discord.ButtonStyle.secondary)
+    async def answer_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.send_modal(
+            VerificationCaptchaModal(
+                self.role_id,
+                self.user_id,
+                self.answer,
+                "画像認証",
+                "画像にある文字",
+                "認証(画像認証)",
+                10,
+            )
+        )
+
+class VerificationButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"verify:(?P<method>one_click|math|image):(?P<role_id>[1-9][0-9]{0,19})",
+):
+    def __init__(self, method: str, role_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="認証",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"verify:{method}:{role_id}",
+            )
+        )
+        self.method = method
+        self.role_id = role_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item[typing.Any],
+        match: typing.Match[str],
+        /,
+    ) -> "VerificationButton":
+        return cls(match["method"], int(match["role_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if self.method == "one_click":
+            await grant_verification_role(
+                interaction, self.role_id, "認証(ワンクリック)"
+            )
+            return
+        if self.method == "math":
+            left = secrets.randbelow(10) + 1
+            right = secrets.randbelow(10) + 1
+            await interaction.response.send_modal(
+                VerificationCaptchaModal(
+                    self.role_id,
+                    interaction.user.id,
+                    str(left + right),
+                    "計算式認証",
+                    f"{left} + {right} =",
+                    "認証(計算式)",
+                    2,
+                )
+            )
+            return
+
+        answer = generate_captcha_text()
+        embed = discord.Embed(
+            title="画像認証",
+            description="画像にある文字を入力してください。",
+            color=discord.Colour.blurple(),
+        )
+        embed.set_image(url="attachment://captcha.png")
+        await interaction.response.send_message(
+            embed=embed,
+            file=generate_captcha_image(answer),
+            view=ImageCaptchaView(self.role_id, interaction.user.id, answer),
+            ephemeral=True,
+        )
+
 class AnswerModal(discord.ui.Modal, title="回答"):
     answer = discord.ui.TextInput(label="答え", max_length=200)
 
@@ -261,8 +464,8 @@ class AnswerButton(
     async def from_custom_id(
         cls,
         interaction: discord.Interaction,
-        item: discord.ui.Button,
-        match,
+        item: discord.ui.Item[typing.Any],
+        match: typing.Match[str],
         /,
     ) -> "AnswerButton":
         return cls(int(match["post_id"]))
@@ -283,9 +486,10 @@ class Client(discord.Client):
 
     async def setup_hook(self) -> None:
         init_db()
-        self.add_dynamic_items(AnswerButton)
+        self.add_dynamic_items(AnswerButton, VerificationButton)
         self.tree.add_command(set_question_channel)
         self.tree.add_command(random_question)
+        self.tree.add_command(verify)
         self.tree.add_command(credit)
         await self.tree.sync()
         self.daily_question.start()
@@ -342,6 +546,87 @@ async def random_question(interaction: discord.Interaction, difficulty: int) -> 
     await interaction.response.send_message(
         build_question_content(question_id, questions[question_id]),
         view=build_view(post_id),
+    )
+
+@discord.app_commands.command(name="verify", description="認証パネルを設置します")
+@discord.app_commands.guild_only
+@discord.app_commands.default_permissions(administrator=True)
+@discord.app_commands.choices(verify_type=[
+    discord.app_commands.Choice(name="ワンクリック", value="one_click"),
+    discord.app_commands.Choice(name="計算式", value="math"),
+    discord.app_commands.Choice(name="画像認証", value="image"),
+])
+@discord.app_commands.describe(
+    role="認証後に付与するロール",
+    verify_type="認証方法",
+    title="パネルのタイトル",
+    description="パネルの説明文",
+    image="パネルの画像",
+)
+async def verify(
+    interaction: discord.Interaction,
+    role: discord.Role,
+    verify_type: discord.app_commands.Choice[str],
+    title: str = "認証パネル",
+    description: str = "以下のボタンから認証を行ってください。",
+    image: discord.Attachment | None = None,
+) -> None:
+    guild = interaction.guild
+    if guild is None or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "サーバー内でのみ利用できます。", ephemeral=True
+        )
+        return
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message(
+            "この機能は管理者のみ利用できます。", ephemeral=True
+        )
+        return
+    if not can_assign_role(guild, role):
+        await interaction.response.send_message(
+            "このロールを付与するには、BOTのManage Roles権限と、対象ロールより上のBOTロールが必要です。",
+            ephemeral=True,
+        )
+        return
+    if not title.strip() or len(title) > 256 or len(description) > 4096:
+        await interaction.response.send_message(
+            "タイトルは1〜256文字、説明文は4096文字以内で指定してください。",
+            ephemeral=True,
+        )
+        return
+    if image is not None and not (image.content_type or "").startswith("image/"):
+        await interaction.response.send_message(
+            "画像ファイルを指定してください。", ephemeral=True
+        )
+        return
+    channel = interaction.channel
+    if not isinstance(channel, discord.abc.Messageable):
+        await interaction.response.send_message(
+            "このチャンネルにはパネルを設置できません。", ephemeral=True
+        )
+        return
+
+    panel_embed = discord.Embed(
+        title=title,
+        description=description,
+        color=discord.Colour.blurple(),
+    )
+    if image is not None:
+        panel_embed.set_image(url=image.url)
+    view = discord.ui.View(timeout=None)
+    view.add_item(VerificationButton(verify_type.value, role.id))
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await channel.send(embed=panel_embed, view=view)
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "このチャンネルにパネルを送信する権限がありません。", ephemeral=True
+        )
+        return
+    await interaction.followup.send(
+        f"認証パネルを設置しました。種類: {verify_type.name} / ロール: {role.mention}",
+        ephemeral=True,
     )
 
 @discord.app_commands.command(name="credit", description="クレジットを表示します")
