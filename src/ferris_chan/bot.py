@@ -199,6 +199,14 @@ def can_assign_role(guild: discord.Guild, role: discord.Role) -> bool:
 def generate_captcha_text(length: int = 5) -> str:
     return "".join(secrets.choice(CAPTCHA_ALPHABET) for _ in range(length))
 
+def generate_captcha_choices(answer: str) -> list[str]:
+    choices = {answer}
+    while len(choices) < 5:
+        choices.add(generate_captcha_text(len(answer)))
+    result = list(choices)
+    secrets.SystemRandom().shuffle(result)
+    return result
+
 def generate_captcha_image(text: str) -> discord.File:
     width, height = 220, 80
     image = Image.new("RGB", (width, height), color=(245, 245, 245))
@@ -300,12 +308,34 @@ class VerificationCaptchaModal(discord.ui.Modal):
             return
         await grant_verification_role(interaction, self.role_id, self.reason)
 
+class ImageCaptchaSelect(discord.ui.Select):
+    def __init__(self, answer: str, role_id: int, choices: list[str]) -> None:
+        super().__init__(
+            placeholder="正しいものを選択",
+            options=[
+                discord.SelectOption(label=choice, value=choice) for choice in choices
+            ],
+            min_values=1,
+            max_values=1,
+        )
+        self.answer = answer
+        self.role_id = role_id
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if self.values[0] != self.answer:
+            await interaction.response.send_message(
+                "不正解です。もう一度お試しください。", ephemeral=True
+            )
+            return
+        await grant_verification_role(interaction, self.role_id, "認証(画像認証)")
+
 class ImageCaptchaView(discord.ui.View):
     def __init__(self, role_id: int, user_id: int, answer: str) -> None:
         super().__init__(timeout=120)
-        self.role_id = role_id
         self.user_id = user_id
-        self.answer = answer
+        self.add_item(
+            ImageCaptchaSelect(answer, role_id, generate_captcha_choices(answer))
+        )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.user_id:
@@ -314,22 +344,6 @@ class ImageCaptchaView(discord.ui.View):
             "この認証は開始したユーザーのみ回答できます。", ephemeral=True
         )
         return False
-
-    @discord.ui.button(label="回答を入力", style=discord.ButtonStyle.secondary)
-    async def answer_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await interaction.response.send_modal(
-            VerificationCaptchaModal(
-                self.role_id,
-                self.user_id,
-                self.answer,
-                "画像認証",
-                "画像にある文字",
-                "認証(画像認証)",
-                10,
-            )
-        )
 
 class VerificationButton(
     discord.ui.DynamicItem[discord.ui.Button],
@@ -381,7 +395,7 @@ class VerificationButton(
         answer = generate_captcha_text()
         embed = discord.Embed(
             title="画像認証",
-            description="画像にある文字を入力してください。",
+            description="画像にある文字を選択してください。",
             color=discord.Colour.blurple(),
         )
         embed.set_image(url="attachment://captcha.png")
