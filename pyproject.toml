@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ferris_chan"
 description = "Rust Developers JP Discord BOT"
 version = "0.1.0"
-dependencies = ["discord.py==2.7.1", "python-dotenv==1.2.4", "Pillow"]
+dependencies = ["discord.py==2.7.1", "python-dotenv==1.2.4", "Pillow==13.0.0"]
 requires-python = ">=3.14"
 readme = "README.md"
 

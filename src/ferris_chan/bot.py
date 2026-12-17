@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 
 RANK_EMOJIS = {1: "🥇", 2: "🥈", 3: "🥉"}
 CAPTCHA_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+VERIFY_BUTTON_TEMPLATE = r"verify:(?P<method>one_click|math|image):(?P<role_id>[1-9][0-9]{0,19})"
 
 ranking_locks: collections.defaultdict[int, asyncio.Lock] = collections.defaultdict(asyncio.Lock)
 
@@ -248,14 +249,22 @@ async def grant_verification_role(
         await interaction.response.send_message("既に認証済みです。", ephemeral=True)
         return
 
+    await interaction.response.defer(ephemeral=True, thinking=True)
     try:
         await interaction.user.add_roles(role, reason=reason)
     except discord.Forbidden:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "権限不足でロールを付与できません。", ephemeral=True
         )
         return
-    await interaction.response.send_message("認証に成功しました。", ephemeral=True)
+    except discord.HTTPException:
+        log.exception("認証ロールの付与に失敗しました")
+        await interaction.followup.send(
+            "通信エラーでロールを付与できませんでした。時間を置いて再度お試しください。",
+            ephemeral=True,
+        )
+        return
+    await interaction.followup.send("認証に成功しました。", ephemeral=True)
 
 class VerificationCaptchaModal(discord.ui.Modal):
     def __init__(
@@ -268,7 +277,7 @@ class VerificationCaptchaModal(discord.ui.Modal):
         reason: str,
         max_length: int,
     ) -> None:
-        super().__init__(title=title)
+        super().__init__(title=title, timeout=600)
         self.role_id = role_id
         self.user_id = user_id
         self.answer = answer
@@ -324,7 +333,7 @@ class ImageCaptchaView(discord.ui.View):
 
 class VerificationButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"verify:(?P<method>one_click|math|image):(?P<role_id>[1-9][0-9]{0,19})",
+    template=VERIFY_BUTTON_TEMPLATE,
 ):
     def __init__(self, method: str, role_id: int) -> None:
         super().__init__(
@@ -622,6 +631,13 @@ async def verify(
     except discord.Forbidden:
         await interaction.followup.send(
             "このチャンネルにパネルを送信する権限がありません。", ephemeral=True
+        )
+        return
+    except discord.HTTPException:
+        log.exception("認証パネルの送信に失敗しました")
+        await interaction.followup.send(
+            "通信エラーでパネルを設置できませんでした。時間を置いて再度お試しください。",
+            ephemeral=True,
         )
         return
     await interaction.followup.send(
